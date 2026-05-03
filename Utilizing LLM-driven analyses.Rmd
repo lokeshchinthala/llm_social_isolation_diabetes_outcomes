@@ -1,0 +1,807 @@
+---
+title: "Association of LLM-derived Social Isolation with Diabetes Complication Severity in Adults with Type 2 Diabetes: A Propensity Score-Matched EHR Study"
+author: "Lokesh Chinthala"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE
+)
+```
+
+
+
+```{css, echo=FALSE}
+body {
+  counter-reset: counter-rchunks;
+}
+
+div.main-container {
+  padding-left: 5em;
+}
+
+pre.r {
+  counter-increment: counter-rchunks;
+  position: relative;
+  overflow: visible;
+}
+
+pre.r::before {
+  content: 'In [' counter(counter-rchunks) ']: ';
+  display: inline-block;
+  position: absolute;
+  left: -5em;
+  color: rgb(48, 63, 159);
+}
+```
+
+
+```{r echo=FALSE}
+library(tidyverse)  # Organizing data
+library(dplyr)      # Data manipulation
+library(cobalt)     # Covariate Balance
+library(MatchIt)    # Matching
+library(tableone)   # Baseline characteristics
+library(naniar)     # Missingness
+library(lme4)       # Mixed models
+library(lmerTest)   # p-values for Linear Mixed-Effects Models
+library(ggplot2)    # Visualizations
+library(performance)  # Model performance
+library(broom)  # Convert fitted objects from R linear-models into tidy data frames
+library(broom.mixed)  # Convert fitted objects from R mixed-models into tidy data frames
+library(ordinal)    # Ordinal Logistic regression
+library(ggcorrplot) # Correlation plot
+library(marginaleffects)
+```
+
+## Exploratory Data Analysis (EDA)
+
+### Load data
+```{r echo=FALSE}
+# Read csv file
+df_src <- read.csv('Utilizing_LLM-driven_analyses_data.csv') 
+```
+
+---------------------------------------------------------------------------------------------------
+#   Converting aDCSI score to categories - 1, 2, 3, 4, $gte 5$
+
+https://ajmc.s3.amazonaws.com/_media/_pdf/AJMC_02_2019_Wicke%20final.pdf
+---------------------------------------------------------------------------------------------------
+```{r echo=FALSE}
+# Exclude Note count as it was used to identify exposure
+df <- df_src %>%
+  mutate(ADCSI_BINS = case_when(
+    ADCSI_SCORE_OVERALL == 0 ~ "0",
+    ADCSI_SCORE_OVERALL == 1 ~ "1",
+    ADCSI_SCORE_OVERALL == 2 ~ "2",
+    ADCSI_SCORE_OVERALL == 3 ~ "3",
+    ADCSI_SCORE_OVERALL == 4 ~ "4",
+    ADCSI_SCORE_OVERALL >= 5 ~ "5+"
+  )) %>%
+  
+  # Set as ordered factor
+  mutate(ADCSI_BINS = factor(ADCSI_BINS, 
+                             levels = c("0", "1", "2", "3", "4", "5+"), 
+                             ordered = TRUE))
+```
+
+
+
+```{r echo=FALSE}
+# Verify the ADCSI distribution
+table(df$ADCSI_BINS)
+```
+
+
+### Categorize RACE_CATEGORY
+```{r}
+# RACE_CATEGORY
+df <- df %>%
+  mutate(RACE_CATEGORY = case_when(
+    RACE %in% c("White") ~ "White",
+    RACE %in% c("Black or African American") ~ "Black or African American",
+    TRUE ~ "Other/Unknown/Multiple"
+  ))
+```
+
+
+
+```{r}
+# Verify the RACE_CATEGORY distribution
+table(df$RACE_CATEGORY)
+```
+
+
+```{r}
+# Verify the GENDER distribution
+table(df$GENDER)
+```
+
+
+```{r}
+# Visual VISITS_TOTAL
+ggplot(df, aes(x = VISITS_TOTAL)) +
+  geom_histogram(fill = "#ff8200", bins = 30) +
+  theme_minimal()
+
+
+# Visual log(VISITS_TOTAL)
+ggplot(df, aes(x = log(VISITS_TOTAL))) +
+  geom_histogram(fill = "#ff8200", bins = 30) +
+  theme_minimal()
+```
+
+
+### Pre-processing
+```{r echo=FALSE}
+# Numeric variables
+df$AGE <- as.numeric(df$AGE)
+df$ADCSI_SCORE_OVERALL <- as.numeric(df$ADCSI_SCORE_OVERALL)
+df$VISITS_TOTAL <- as.numeric(df$VISITS_TOTAL)
+
+# Transform Visits
+df$VISITS <- log(as.numeric(df$VISITS_TOTAL))
+
+# Ensure categorical variables are factors
+df$ADCSI_SCORE_RENAL <- factor(df$ADCSI_SCORE_RENAL, 
+                               levels = c(0, 1, 2), 
+                               ordered = TRUE)
+df$ADCSI_SCORE_NEUROLOGICAL <- factor(df$ADCSI_SCORE_NEUROLOGICAL, 
+                                      levels = c(0, 1, 2), 
+                                      ordered = TRUE)
+df$ADCSI_SCORE_OCULAR <- factor(df$ADCSI_SCORE_OCULAR,
+                                levels = c(0, 1, 2), 
+                                ordered = TRUE)
+df$ADCSI_SCORE_CARDIOVASCULAR <- factor(df$ADCSI_SCORE_CARDIOVASCULAR, 
+                                        levels = c(0, 1, 2), 
+                                        ordered = TRUE)
+df$ADCSI_SCORE_CEREBROVASCULAR <- factor(df$ADCSI_SCORE_CEREBROVASCULAR, 
+                                         levels = c(0, 1, 2), 
+                                         ordered = TRUE)
+df$ADCSI_SCORE_PERIPHERAL_VASCULAR <- factor(df$ADCSI_SCORE_PERIPHERAL_VASCULAR, 
+                                             levels = c(0, 1, 2), 
+                                             ordered = TRUE)
+df$ADCSI_SCORE_METABOLIC <- factor(df$ADCSI_SCORE_METABOLIC, 
+                                   levels = c(0, 1, 2), 
+                                   ordered = TRUE)
+df$SOCIAL_ISOLATION_EXPOSED <- as.factor(df$SOCIAL_ISOLATION_EXPOSED)
+df$GENDER <- as.factor(df$GENDER)
+df$RACE <- as.factor(df$RACE)
+df$RACE_CATEGORY <- as.factor(df$RACE_CATEGORY)
+df$HCO <- as.factor(df$HCO)
+df$SVI <- factor(df$SVI, levels=c("Low", "Low-Medium", "Medium-High", "High"))
+```
+
+
+### Missingness
+```{r echo=FALSE, results='hide'}
+# Proportion of Missing Data per Variable
+miss_var_summary(df)
+```
+
+
+### RACE distribution precategorization
+```{r}
+raw_race_distribution <- df %>% 
+  group_by(RACE) %>% 
+  summarise(
+    n = n(),
+    exposed = sum(SOCIAL_ISOLATION_EXPOSED == 1, na.rm = TRUE),
+    non_exposed = sum(SOCIAL_ISOLATION_EXPOSED == 0, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  mutate(
+    pct_of_total_sample = round((n / sum(n)) * 100, 2),
+    pct_exposed_within_RACE_CATEGORY = round((exposed / sum(n)) * 100, 2),
+    pct_non_exposed_within_RACE_CATEGORY = round((non_exposed / sum(n)) * 100, 2)
+  ) %>%
+  select(RACE, n, pct_of_total_sample, exposed, pct_exposed_within_RACE_CATEGORY, 
+         non_exposed, pct_non_exposed_within_RACE_CATEGORY)
+
+raw_race_distribution
+```
+
+
+### RACE_CATEGORY distribution post-categorization
+```{r echo=FALSE}
+post_race_distribution <- df %>% 
+  group_by(RACE_CATEGORY) %>% 
+  summarise(
+    n = n(),
+    exposed = sum(SOCIAL_ISOLATION_EXPOSED == 1, na.rm = TRUE),
+    non_exposed = sum(SOCIAL_ISOLATION_EXPOSED == 0, na.rm = TRUE),
+    .groups = "drop"
+  ) %>% 
+  mutate(
+    pct_of_total_sample = round((n / sum(n)) * 100, 2),
+    pct_exposed_within_RACE_CATEGORY = round((exposed / sum(n)) * 100, 2),
+    pct_non_exposed_within_RACE_CATEGORY = round((non_exposed / sum(n)) * 100, 2)
+  ) %>%
+  select(RACE_CATEGORY, n, pct_of_total_sample, exposed, pct_exposed_within_RACE_CATEGORY, 
+         non_exposed, pct_non_exposed_within_RACE_CATEGORY)
+```
+
+
+```{r echo=FALSE, out.width="100%"}
+# Distribution of aDCSI score
+ggplot(df, aes(x = as.numeric(ADCSI_BINS))) +
+  geom_bar(fill = "#ff8200") +
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = -0.5)+
+  scale_x_continuous(breaks = seq(0, 6, by = 1)) +
+  scale_y_continuous(breaks = seq(0, 10000, by = 2000)) +
+  labs(title = "Distribution of aDCSI Scores in raw data",
+       x = "aDCSI Score",
+       y = "Number of Patients") +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+
+# Section -1 : PSM Mactching
+----------------------------
+### Excludes healthcare utilization (VISITS_TOTAL/VISITS)
+#### Perform 1:4 Nearest Neighbor Matching
+
+Healthcare utilization variable was not included in the propensity score model because higher encounter frequency increases opportunities for social isolation to be documented in clinical notes. These variables were instead included in the regression models to adjust for differences in healthcare contact.
+```{r echo=FALSE}
+# Formula: Exposed ~ Covariates
+ps_model_env <- matchit(SOCIAL_ISOLATION_EXPOSED ~ AGE + GENDER + RACE_CATEGORY + SVI,
+                 data = df,
+                 method = "nearest", 
+                 distance = "glm",
+                 link = "logit",      # Propensity score
+                 ratio = 4,           # 1:4 Matching
+                 caliper = 0.2,       # Standard quality threshold
+                 replace = FALSE)     # No reuse of controls
+```
+
+
+**PSM Summary**
+```{r echo=FALSE, results='hide'}
+# Summary PSM model 
+ps_summary_env <- summary(ps_model_env, un = TRUE)
+
+cat("Unmatched Covariate Balance")
+print(ps_summary_env$sum.all)
+
+cat("Matched Covariate Balance")
+print(ps_summary_env$sum.matched)
+```
+
+
+**PSM Histogram**
+```{r psm_histogram, echo=FALSE}
+p_env <- bal.plot(
+  ps_model_env,
+  var.name = "distance",
+  which = "both",       # before & after matching
+  type = "histogram",
+  mirror = TRUE,
+  colors = c("#ff8200", "#115740")
+)
+
+# Update legend labels
+p_env + 
+  scale_fill_manual(
+    values = c("#ff8200", "#115740"),
+    labels = c("No Social Isolation", "Social Isolation")
+  ) +
+  labs(
+    title = "Propensity Score Distribution",
+    subtitle = "Comparing Raw vs. Matched Samples",
+    fill = "Social Isolation"
+  ) +
+  theme_minimal() +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5))
+```
+
+
+**PSM - Balance Visualization - Love Plot**
+```{r loveplot, echo=FALSE, out.width="100%"}
+# Standardized Mean Differences needs to be under 0.1
+love.plot(ps_model_env, 
+          threshold = 0.1, 
+          binary = "std", 
+          stars = "raw",
+          abs = TRUE,
+          colors = c("#ff8200", "#115740"),
+          main = "Covariate Balance: Social Isolation vs. Controls")
+
+# ggsave("covariate_balance.png")
+```
+
+
+#### Matched Dataset
+```{r echo=FALSE, out.width="100%"}
+# Extract matched dataset - Rename weights
+matched_data_env <- match.data(ps_model_env) %>%
+  rename(weights_env = weights)
+
+# Confirm final Sample Size
+table(matched_data_env$SOCIAL_ISOLATION_EXPOSED)
+```
+
+
+#### Covariate Balance Table
+```{r echo=FALSE, out.width="100%"}
+vars_env <- c("AGE","GENDER","RACE_CATEGORY","SVI","VISITS")
+
+tab1_env <- CreateTableOne(vars = vars_env, 
+                       strata = "SOCIAL_ISOLATION_EXPOSED", 
+                       data = matched_data_env, 
+                       test = TRUE)
+
+# Print with SMD
+print(tab1_env, 
+      smd = TRUE, 
+      pMethods = TRUE, 
+      showAllLevels = TRUE, 
+      formatOptions = list(big.mark = ","))
+```
+
+```{r}
+# Table for original data
+tab1_unmatched <- CreateTableOne(vars = vars_env, 
+                                 strata = "SOCIAL_ISOLATION_EXPOSED", 
+                                 data = df,
+                                 test = TRUE)
+
+print(tab1_unmatched, smd = TRUE, pMethods = TRUE, title = "Table 1: Baseline Characteristics (Before Matching)")
+```
+
+### Patient counts per HCO
+```{r echo=FALSE}
+matched_data_env %>% 
+  select(PERSON_ID, SOCIAL_ISOLATION_EXPOSED, HCO) %>% 
+    group_by(HCO) %>%
+      summarise(n=n(), 
+                exposed = sum(SOCIAL_ISOLATION_EXPOSED == 1, na.rm = TRUE),
+                proportion_exposed = round((exposed / n)*100, 2))
+```
+
+
+### To check correlation
+```{r echo=FALSE}
+# Convert factors to numeric and check correlation
+cor_data <- matched_data_env[, c("AGE", "SOCIAL_ISOLATION_EXPOSED", "GENDER", "VISITS", "HCO", "RACE_CATEGORY")]
+
+cor_matrix <- cor(data.frame(
+  AGE = as.numeric(cor_data$AGE),
+  SOCIAL_ISOLATION = as.numeric(as.factor(cor_data$SOCIAL_ISOLATION_EXPOSED)),
+  GENDER = as.numeric(as.factor(cor_data$GENDER)),
+  RACE = as.numeric(as.factor(cor_data$RACE_CATEGORY)),
+  VISITS = as.numeric(cor_data$VISITS),
+  HCO = as.numeric(cor_data$HCO)
+), method = "spearman", use = "complete.obs")
+
+print(cor_matrix)
+```
+
+
+```{r echo=FALSE, out.width="100%"}
+ggcorrplot(cor_matrix, 
+           hc.order = TRUE,           # Reorders variables by similarity
+           outline.col = "lightgray",
+           lab = TRUE,                # Add the correlation numbers on the plot
+           colors = c("#115740", "lightgray", "#ff8200"),
+           title = "Correlation Matrix: Age, Gender, and Social Isolation, Visits",
+           legend.title = "Corr")
+
+# ggsave("correlation_plot.png")
+```
+
+
+# Section - 1
+-------------
+## Primary Analysis
+
+### Unadjusted analysis
+```{r unadjusted_primary_analysis, echo=FALSE, out.width="100%"}
+unadjustd_model <- clm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED, 
+               data = matched_data_env, 
+               weights = weights_env)
+
+summary(unadjustd_model)
+
+# Extract coefficient table
+ct_re_una <- coef(summary(unadjustd_model))
+
+# Compute ORs
+OR_re_una <- exp(ct_re_una[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_re_una <- exp(
+  ct_re_una[, "Estimate"] - 1.96 * ct_re_una[, "Std. Error"])
+CI_upper_re_una <- exp(
+  ct_re_una[, "Estimate"] + 1.96 * ct_re_una[, "Std. Error"])
+
+# Combine into final table
+results_ord_re_una <- cbind(
+  ct_re_una,
+  OR = OR_re_una,
+  CI_lower_una = CI_lower_re_una,
+  CI_upper_una = CI_upper_re_una
+)
+
+round(results_ord_re_una, 3)
+```
+
+
+### Adjusted analysis - HCO as the fixed effect
+```{r adjusted_primary_analysis, echo=FALSE, out.width="100%"}
+primary_model <- clm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED + 
+                                      AGE + GENDER + RACE_CATEGORY + SVI + 
+                                      VISITS + HCO, 
+                                    data = matched_data_env, 
+                                    weights = weights_env)
+
+summary(primary_model)
+
+# Extract coefficient table
+ct_primary_model <- coef(summary(primary_model))
+
+# Compute ORs
+OR_primary_model <- exp(ct_primary_model[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_pm <- exp(
+  ct_primary_model[, "Estimate"] - 1.96 * ct_primary_model[, "Std. Error"])
+CI_upper_pm <- exp(
+  ct_primary_model[, "Estimate"] + 1.96 * ct_primary_model[, "Std. Error"])
+
+# Combine into final table
+results_primary_model <- cbind(
+  ct_primary_model,
+  OR = OR_primary_model,
+  CI_lower = CI_lower_pm,
+  CI_upper = CI_upper_pm
+)
+
+round(results_primary_model, 3)
+```
+
+
+# Section - 2 
+-------------
+## Secondary Analysis
+*To evaluate whether documented social isolation is independently associated with specific categories of diabetes complications.*
+```{r}
+# List of category-specific ADCSI variables
+adcsi_categories <- c(
+  "ADCSI_SCORE_RENAL",
+  "ADCSI_SCORE_NEUROLOGICAL",
+  "ADCSI_SCORE_OCULAR",
+  "ADCSI_SCORE_CARDIOVASCULAR",
+  "ADCSI_SCORE_CEREBROVASCULAR",
+  "ADCSI_SCORE_PERIPHERAL_VASCULAR",
+  "ADCSI_SCORE_METABOLIC"
+)
+
+matched_data_env %>%
+  select(all_of(adcsi_categories)) %>%
+  pivot_longer(cols = everything(), 
+               names_to = "Category", 
+               values_to = "Value") %>%
+  group_by(Category, Value) %>%
+  summarise(n = n(), .groups = "drop")
+```
+
+
+#### Comprehensive Secondary Analysis
+```{r secondary_analysis, echo=FALSE, out.width="100%"}
+# List of category-specific ADCSI variables
+adcsi_categories <- c(
+  "ADCSI_SCORE_RENAL",
+  "ADCSI_SCORE_NEUROLOGICAL",
+  "ADCSI_SCORE_OCULAR",
+  "ADCSI_SCORE_CARDIOVASCULAR",
+  "ADCSI_SCORE_CEREBROVASCULAR",
+  "ADCSI_SCORE_PERIPHERAL_VASCULAR",
+  "ADCSI_SCORE_METABOLIC"
+)
+
+extract_social_isolation_clm <- function(outcome_var) {
+  formula_clm <- as.formula(paste0(
+    outcome_var, " ~ SOCIAL_ISOLATION_EXPOSED + AGE + GENDER + RACE_CATEGORY + SVI + 
+    VISITS + HCO"
+  ))
+  
+  # Fit the model
+  model_clm <- clm(formula_clm, data = matched_data_env, weights = weights_env)
+  
+  # Tidy the model and calculate ORs/CIs
+  tidy(model_clm, conf.int = TRUE, conf.level = 0.95) %>%
+    filter(term == "SOCIAL_ISOLATION_EXPOSED1") %>%
+    mutate(
+      Category = gsub("ADCSI_SCORE_", "", outcome_var),
+      OR = exp(estimate),
+      CI_lower = exp(conf.low),
+      CI_upper = exp(conf.high)
+    ) %>%
+    select(Category, estimate, std.error, statistic, p.value, 
+           OR, CI_lower, CI_upper)
+}
+
+# Run the loop and combine results
+social_isolation_results_clm <- lapply(
+  adcsi_categories, extract_social_isolation_clm) %>%
+  bind_rows()
+
+# View the final comparison table
+print(social_isolation_results_clm %>% 
+        arrange(desc(CI_lower), desc(OR)))
+```
+
+
+```{r echo=FALSE, out.width="100%"}
+# Display OR and CI as labels
+sm_plot <- social_isolation_results_clm %>%
+  select(Category, OR, CI_lower, CI_upper) %>%
+  mutate(label = paste0(round(OR, 2), " [", 
+                        round(CI_lower, 2), "-", 
+                        round(CI_upper, 2), "]")) %>%
+  # Sorty by CI_Lower
+  arrange(desc(CI_lower)) %>% 
+  # Reorder
+  mutate(Category = reorder(Category, CI_lower))
+
+# Plot
+ggplot(sm_plot, aes(x = OR, y = Category)) +
+  # Reference line at OR = 1
+  geom_vline(xintercept = 1, linetype = "dashed", color = "red", alpha = 0.6) +
+  # Forest plot lines
+  geom_errorbarh(aes(xmin = CI_lower, xmax = CI_upper), 
+                 height = 0.2, color = "#115740", size = 0.8) +
+  geom_point(size = 4, color = "#ff8200") +
+  # Add the OR values
+  geom_text(aes(label = label), hjust = -0.2, vjust = -1, size = 3.5, color = "black") +
+  labs(
+    title = "Social Isolation Odds Ratio",
+    subtitle = "Comparison across different organ-specific models",
+    x = "Odds Ratio (95% CI)",
+    y = "",
+    caption = "Note: Models adjusted for Age, Gender, Race, SVI, Visits and HCO."
+  ) +
+  theme_minimal() + 
+  theme(
+    plot.title = element_text(face = "bold", size = 12, hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5),
+    plot.caption = element_text(hjust = 0, size = 9, face = "italic", color = "grey30"),
+    axis.text.y = element_text(size = 10, face = "bold"),
+    panel.grid.minor = element_blank()
+  )
+
+# ggsave('sm_model_comparission.png')
+```
+
+
+# Section - 3
+-------------
+## Sensitivity Analysis
+
+### To test if Skewed Visits impacted the association
+#### Visits vs log(Vistis)
+```{r sensitivity analysis - visits, echo=FALSE, out.width="100%"}
+non_transform_visits_model <- clm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED + 
+                                      AGE + GENDER + RACE_CATEGORY + SVI + 
+                                      VISITS_TOTAL + HCO, 
+                                    data = matched_data_env, 
+                                    weights = weights_env)
+
+summary(non_transform_visits_model)
+
+# Extract coefficient table
+ct_non_transform_visits_model <- coef(summary(non_transform_visits_model))
+
+# Compute ORs
+OR_non_transform_visits_model <- exp(ct_non_transform_visits_model[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_non_transform_visits_model <- exp(
+  ct_non_transform_visits_model[, "Estimate"] - 1.96 * ct_non_transform_visits_model[, "Std. Error"])
+CI_upper_non_transform_visits_model <- exp(
+  ct_non_transform_visits_model[, "Estimate"] + 1.96 * ct_non_transform_visits_model[, "Std. Error"])
+
+# Combine into final table
+results_non_transform_visits_model <- cbind(
+  ct_non_transform_visits_model,
+  OR = OR_non_transform_visits_model,
+  CI_lower = CI_lower_non_transform_visits_model,
+  CI_upper = CI_upper_non_transform_visits_model
+)
+
+round(results_non_transform_visits_model, 3)
+```
+
+
+```{r}
+# Compare models with Race and log transform Race
+anova(primary_model, non_transform_visits_model, test = "Chisq")
+```
+
+### To test if categorizing Race impacted the asssociation
+```{r sensitivity analysis - race, echo=FALSE, out.width="100%"}
+race_non_cat_model <- clm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED + 
+                                      AGE + GENDER + RACE + SVI + 
+                                      VISITS + HCO, 
+                                    data = matched_data_env, 
+                                    weights = weights_env)
+
+summary(race_non_cat_model)
+
+# Extract coefficient table
+ct_race_non_cat_model <- coef(summary(race_non_cat_model))
+
+# Compute ORs
+OR_race_non_cat_model <- exp(ct_race_non_cat_model[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_race_non_cat_model <- exp(
+  ct_race_non_cat_model[, "Estimate"] - 1.96 * ct_race_non_cat_model[, "Std. Error"])
+CI_upper_race_non_cat_model <- exp(
+  ct_race_non_cat_model[, "Estimate"] + 1.96 * ct_race_non_cat_model[, "Std. Error"])
+
+# Combine into final table
+results_race_non_cat_model <- cbind(
+  ct_race_non_cat_model,
+  OR = OR_race_non_cat_model,
+  CI_lower = CI_lower_race_non_cat_model,
+  CI_upper = CI_upper_race_non_cat_model
+)
+
+round(results_race_non_cat_model, 3)
+```
+
+
+```{r}
+# Compare models with Race and log transform Race
+anova(primary_model, race_non_cat_model, test = "Chisq")
+```
+
+
+### Adjusted analysis - Excluded healthcare utilization
+*Sensitivity Analysis was performed to see if healthcare utilization was masking or over explaining the effect of social isolation.*
+```{r sensitivity analysis - healthcare utilization, echo=FALSE, out.width="100%"}
+sensitivity_model_wo_visits  <- clm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED + 
+                                      AGE + GENDER + RACE_CATEGORY + SVI + HCO, 
+                                    data = matched_data_env, 
+                                    weights = weights_env)
+
+summary(sensitivity_model_wo_visits)
+
+# Extract coefficient table
+ct_sensitivity_model_wo_visits <- coef(summary(sensitivity_model_wo_visits))
+
+# Compute ORs
+OR_sensitivity_model_wo_visits <- exp(ct_sensitivity_model_wo_visits[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_sm_wo_visits <- exp(
+  ct_sensitivity_model_wo_visits[, "Estimate"] - 1.96 * ct_sensitivity_model_wo_visits[, "Std. Error"])
+CI_upper_sm_wo_visits <- exp(
+  ct_sensitivity_model_wo_visits[, "Estimate"] + 1.96 * ct_sensitivity_model_wo_visits[, "Std. Error"])
+
+# Combine into final table
+results_sm_wo_visits <- cbind(
+  ct_sensitivity_model_wo_visits,
+  OR = OR_sensitivity_model_wo_visits,
+  CI_lower = CI_lower_sm_wo_visits,
+  CI_upper = CI_upper_sm_wo_visits
+)
+
+round(results_sm_wo_visits, 3)
+```
+
+
+### Adjusted analysis - HCO as the random effect
+```{r adjusted_analysis_hco_fixed_effect, echo=FALSE, out.width="100%"}
+adjustd_model_clmm_re_env <- clmm(ADCSI_BINS ~ SOCIAL_ISOLATION_EXPOSED + 
+                                      AGE + GENDER + RACE_CATEGORY + SVI + 
+                                      VISITS + (1 | HCO), 
+                                    data = matched_data_env, 
+                                    weights = weights_env)
+
+summary(adjustd_model_clmm_re_env)
+
+# Extract coefficient table
+ct_re_a_clmm_env <- coef(summary(adjustd_model_clmm_re_env))
+
+# Compute ORs
+OR_re_a_clmm_env <- exp(ct_re_a_clmm_env[, "Estimate"])
+
+# 95% CI for ORs
+CI_lower_re_a_clmm_env <- exp(
+  ct_re_a_clmm_env[, "Estimate"] - 1.96 * ct_re_a_clmm_env[, "Std. Error"])
+CI_upper_re_a_clmm_env <- exp(
+  ct_re_a_clmm_env[, "Estimate"] + 1.96 * ct_re_a_clmm_env[, "Std. Error"])
+
+# Combine into final table
+results_ord_re_a_clmm_env <- cbind(
+  ct_re_a_clmm_env,
+  OR = OR_re_a_clmm_env,
+  CI_lower = CI_lower_re_a_clmm_env,
+  CI_upper = CI_upper_re_a_clmm_env
+)
+
+round(results_ord_re_a_clmm_env, 3)
+```
+
+
+### Comprehensive code for interaction terms
+```{r, interaction_terms_funcation, echo=FALSE, out.width="100%"}
+extract_interaction_only <- function(data, exposure, modifiers, outcome, all_covariates, weights_col = NULL) {
+  all_results <- list()
+  
+  for (mod in modifiers) {
+    adj_covariates <- all_covariates[all_covariates != mod]
+    
+    # Formula string
+    formula_str <- paste0(
+      outcome, " ~ ", exposure, " * ", mod, " + ", 
+      paste(adj_covariates, collapse = " + ")
+    )
+   
+    # Fit Model
+    model <- tryCatch({
+      clm(as.formula(formula_str), 
+          data = data, 
+          weights = if(!is.null(weights_col)) data[[weights_col]] else NULL)
+    }, error = function(e) { return(NULL) })
+    
+    if(is.null(model)) next
+    
+    # Summary Table
+    ct <- coef(summary(model))
+    
+    # Interaction rows
+    interaction_rows <- grep(":", rownames(ct), value = TRUE)
+    
+    if(length(interaction_rows) > 0) {
+      sub_ct <- ct[interaction_rows, , drop = FALSE]
+      
+      res <- data.frame(
+        Modifier = mod,
+        Term = interaction_rows,
+        Estimate = sub_ct[, "Estimate"],
+        Z_value = sub_ct[, "z value"],
+        OR = exp(sub_ct[, "Estimate"]),
+        LCI = exp(sub_ct[, "Estimate"] - 1.96 * sub_ct[, "Std. Error"]),
+        UCI = exp(sub_ct[, "Estimate"] + 1.96 * sub_ct[, "Std. Error"]),
+        P_Value = sub_ct[, "Pr(>|z|)"]
+      )
+      
+      all_results[[mod]] <- res
+    }
+  }
+  
+  return(do.call(rbind, all_results))
+}
+```
+
+
+```{r}
+# Covariate list
+full_covariate_list <- c("AGE", "GENDER", "RACE_CATEGORY", "VISITS", "SVI", "HCO")
+
+# Covariates to test for interaction
+modifiers_to_test <- c("RACE_CATEGORY", "SVI", "GENDER", "VISITS")
+
+# Run
+final_interactions <- extract_interaction_only(
+  data = matched_data_env,
+  exposure = "SOCIAL_ISOLATION_EXPOSED",
+  modifiers = modifiers_to_test,
+  outcome = "ADCSI_BINS",
+  all_covariates = full_covariate_list,
+  weights_col = "weights_env"
+)
+
+# View
+print(round(final_interactions[, 3:8], 3))
+```
