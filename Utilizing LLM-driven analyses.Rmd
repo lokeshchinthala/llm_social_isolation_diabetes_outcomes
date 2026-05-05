@@ -250,6 +250,7 @@ ggplot(df, aes(x = as.numeric(ADCSI_BINS))) +
 Healthcare utilization variable was not included in the propensity score model because higher encounter frequency increases opportunities for social isolation to be documented in clinical notes. These variables were instead included in the regression models to adjust for differences in healthcare contact.
 ```{r echo=FALSE}
 # Formula: Exposed ~ Covariates
+# Note - Age needs to be continous
 ps_model_env <- matchit(SOCIAL_ISOLATION_EXPOSED ~ AGE + GENDER + RACE_CATEGORY + SVI,
                  data = df,
                  method = "nearest", 
